@@ -113,6 +113,7 @@ def _run(cmd: list[str], timeout: int | None = None) -> subprocess.CompletedProc
             stderr=subprocess.PIPE,
             check=False,
             timeout=timeout,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
     except subprocess.TimeoutExpired as exc:
         raise AudioEngineError("오디오 처리 시간이 초과되었습니다.") from exc
@@ -125,7 +126,7 @@ def _run(cmd: list[str], timeout: int | None = None) -> subprocess.CompletedProc
     return result
 
 
-def check_environment() -> dict[str, str]:
+def check_environment(progress: Callable[[int, str], None] | None = None) -> dict[str, str]:
     ffmpeg = _binary("ffmpeg")
     ffprobe = _binary("ffprobe")
     version = _run([ffmpeg, "-version"], timeout=10).stdout.decode("utf-8", errors="replace")
@@ -468,6 +469,10 @@ def remaster_audio(
         raise AudioEngineError("올바른 프리셋을 선택하세요.")
     if not Path(input_path).exists():
         raise AudioEngineError("입력 파일이 존재하지 않습니다.")
+    source, destination = Path(input_path), Path(output_path)
+    if source.resolve() == destination.resolve() or (destination.exists() and source.samefile(destination)):
+        raise AudioEngineError("원본 음원을 덮어쓸 수 없습니다. 다른 출력 경로를 선택하세요.")
+    _codec_args(output_path)
     ffmpeg = _binary("ffmpeg")
     preset = PRESETS[preset_name]
     target_i = float(preset["target_i"])
@@ -488,7 +493,7 @@ def remaster_audio(
             progress(48, "1차 LUFS 측정 중")
         measured = measure_loudness(pre_master, target_i, target_tp, target_lra)
         required = ["input_i", "input_lra", "input_tp", "input_thresh", "target_offset"]
-        if not all(isinstance(measured.get(k), (int, float)) for k in required):
+        if not all(isinstance(measured.get(k), (int, float)) and math.isfinite(measured[k]) for k in required):
             raise AudioEngineError("2-Pass 정규화에 필요한 측정값이 부족합니다.")
         loudnorm = (
             f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:"

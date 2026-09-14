@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from PySide6.QtCore import QObject, QThread, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QUrl, Signal, Slot, Qt
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
@@ -17,6 +17,8 @@ from audio_engine import (
     PRESETS, AudioAnalysis, AudioEngineError, analyze_audio, check_environment,
     remaster_audio, save_analysis_report,
 )
+from comparison_ui import ComparisonPanel
+from preview import prepare_preview, PreviewSession
 
 
 class Worker(QObject):
@@ -41,13 +43,15 @@ class Worker(QObject):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("AI Audio Remaster MVP 0.1")
+        self.setWindowTitle("AI Audio Remaster v0.2")
         self.resize(980, 700)
         self.setAcceptDrops(True)
         self.input_path: str | None = None
         self.output_path: str | None = None
         self.analysis: AudioAnalysis | None = None
         self.thread: QThread | None = None
+        self.worker: Worker | None = None
+        self.closing = False
 
         self.audio_output = QAudioOutput(self)
         self.audio_output.setVolume(0.75)
@@ -68,7 +72,7 @@ class MainWindow(QMainWindow):
 
         file_row = QHBoxLayout()
         self.file_label = QLabel("음원 파일을 선택하거나 창에 드래그하세요.")
-        choose = QPushButton("파일 선택")
+        choose = self.choose_button = QPushButton("파일 선택")
         choose.clicked.connect(self.choose_file)
         self.analyze_button = QPushButton("음질 분석")
         self.analyze_button.setEnabled(False)
@@ -98,7 +102,7 @@ class MainWindow(QMainWindow):
         self.preset = QComboBox()
         self.preset.addItems(PRESETS.keys())
         self.strength = QSlider()
-        self.strength.setOrientation(self.strength.orientation().Horizontal)
+        self.strength.setOrientation(Qt.Orientation.Horizontal)
         self.strength.setRange(0, 100)
         self.strength.setValue(60)
         form.addRow("프리셋", self.preset)
@@ -124,6 +128,11 @@ class MainWindow(QMainWindow):
         self.master_log.setReadOnly(True)
         master_layout.addWidget(self.master_log, 1)
         self.tabs.addTab(master_page, "리마스터링")
+        self.comparison = ComparisonPanel()
+        self.comparison.prepare.clicked.connect(self.start_preview)
+        for button in self.comparison.transport:
+            button.clicked.connect(self.player.stop)
+        self.tabs.addTab(self.comparison, "A/B · 파형 · 스펙트럼")
 
         progress_row = QHBoxLayout()
         self.progress = QProgressBar()
@@ -135,11 +144,12 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.env_label)
 
     def _check_environment(self) -> None:
-        try:
-            self.env_label.setText(check_environment()["version"])
-        except AudioEngineError as exc:
-            self.env_label.setText("FFmpeg 미설치")
-            QMessageBox.warning(self, "환경 확인", str(exc))
+        self.env_label.setText("FFmpeg 환경 확인 중")
+        self._start(Worker(check_environment), self.on_environment_finished)
+
+    @Slot(object)
+    def on_environment_finished(self, result: object) -> None:
+        self.env_label.setText(result["version"])
 
     def dragEnterEvent(self, event) -> None:
         if event.mimeData().hasUrls():
@@ -159,10 +169,19 @@ class MainWindow(QMainWindow):
             self.set_input_file(path)
 
     def set_input_file(self, path: str) -> None:
+        if self.thread is not None:
+            return
         if Path(path).suffix.lower() not in {".wav", ".flac", ".mp3", ".m4a", ".aac", ".ogg"}:
             QMessageBox.warning(self, "파일 형식", "지원되는 음원을 선택하세요.")
             return
-        self.input_path = path
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.comparison.clear()
+        self.comparison.prepare.setEnabled(False)
+        self.summary.setText("분석 전")
+        self.diagnosis.clear()
+        self.master_log.clear()
+        self.input_path = str(Path(path).resolve())
         self.output_path = None
         self.analysis = None
         self.file_label.setText(path)
@@ -170,8 +189,12 @@ class MainWindow(QMainWindow):
         self.master_button.setEnabled(False)
 
     def _start(self, worker: Worker, finished: Callable[[object], None]) -> None:
+        if self.thread is not None:
+            return
         self.analyze_button.setEnabled(False)
         self.master_button.setEnabled(False)
+        self.choose_button.setEnabled(False)
+        self.comparison.prepare.setEnabled(False)
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -180,15 +203,24 @@ class MainWindow(QMainWindow):
         worker.finished.connect(thread.quit)
         worker.failed.connect(self.on_failed)
         worker.failed.connect(thread.quit)
+        worker.finished.connect(worker.deleteLater)
+        worker.failed.connect(worker.deleteLater)
         thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self._restore_buttons)
         self.thread = thread
+        self.worker = worker
         thread.start()
 
     @Slot()
     def _restore_buttons(self) -> None:
+        self.thread = None
+        self.worker = None
+        self.choose_button.setEnabled(True)
         self.analyze_button.setEnabled(bool(self.input_path))
         self.master_button.setEnabled(self.analysis is not None)
+        self.comparison.prepare.setEnabled(bool(self.output_path))
+        if self.closing:
+            self.close()
 
     @Slot()
     def start_analysis(self) -> None:
@@ -208,7 +240,6 @@ class MainWindow(QMainWindow):
         lines = ["[진단]", *[f"• {x}" for x in result.diagnosis], "", "[권장 보정]",
                  *[f"• {x}" for x in result.recommendations]]
         self.diagnosis.setPlainText("\n".join(lines))
-        self.master_button.setEnabled(True)
 
     @Slot()
     def start_mastering(self) -> None:
@@ -223,7 +254,10 @@ class MainWindow(QMainWindow):
             return
         if not Path(path).suffix:
             path += ".flac" if "FLAC" in selected else ".mp3" if "MP3" in selected else ".wav"
-        self.output_path = path
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.comparison.clear()
+        self.output_path = None
         self._start(
             Worker(remaster_audio, self.input_path, path, self.preset.currentText(), self.strength.value()),
             self.on_master_finished,
@@ -253,14 +287,38 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "처리 오류", message)
 
     def play_original(self) -> None:
+        self.comparison.stop()
         if self.input_path:
             self.player.setSource(QUrl.fromLocalFile(self.input_path))
             self.player.play()
 
     def play_result(self) -> None:
+        self.comparison.stop()
         if self.output_path:
             self.player.setSource(QUrl.fromLocalFile(self.output_path))
             self.player.play()
+
+    def start_preview(self) -> None:
+        if self.input_path and self.output_path and self.thread is None:
+            self.player.stop()
+            self.comparison.clear()
+            self._start(Worker(prepare_preview, self.input_path, self.output_path), self.on_preview_finished)
+
+    @Slot(object)
+    def on_preview_finished(self, result: object) -> None:
+        if isinstance(result, PreviewSession):
+            self.comparison.set_session(result)
+
+    def closeEvent(self, event) -> None:
+        if self.thread is not None:
+            self.closing = True
+            self.progress_text.setText("작업이 끝나면 자동으로 종료합니다.")
+            event.ignore()
+            return
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.comparison.clear()
+        event.accept()
 
     def save_report(self) -> None:
         if not self.analysis:

@@ -1,0 +1,7 @@
+.venv/
+.tools/
+ffmpeg-tools.zip
+__pycache__/
+build/
+dist/
+*.spec
